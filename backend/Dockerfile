@@ -1,7 +1,7 @@
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
 
-COPY backend/ReferFlow.sln ./backend/
+COPY backend/ReferFlow.slnx ./backend/
 COPY backend/src/ReferFlow.Domain/ReferFlow.Domain.csproj ./backend/src/ReferFlow.Domain/
 COPY backend/src/ReferFlow.Application/ReferFlow.Application.csproj ./backend/src/ReferFlow.Application/
 COPY backend/src/ReferFlow.Infrastructure/ReferFlow.Infrastructure.csproj ./backend/src/ReferFlow.Infrastructure/

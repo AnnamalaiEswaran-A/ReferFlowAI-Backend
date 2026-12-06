@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ReferFlow.Api/ReferFlow.Api.csproj" />
+    <Project Path="src/ReferFlow.Application/ReferFlow.Application.csproj" />
+    <Project Path="src/ReferFlow.Domain/ReferFlow.Domain.csproj" />
+    <Project Path="src/ReferFlow.Infrastructure/ReferFlow.Infrastructure.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ReferFlow.IntegrationTests/ReferFlow.IntegrationTests.csproj" />
+    <Project Path="tests/ReferFlow.UnitTests/ReferFlow.UnitTests.csproj" />
+  </Folder>
+</Solution>

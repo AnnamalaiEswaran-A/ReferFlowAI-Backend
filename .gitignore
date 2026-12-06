@@ -1,0 +1,22 @@
+# Secrets & local overrides
+.env
+.env.*
+!.env.example
+**/appsettings.Development.json
+**/appsettings.Local.json
+*.pem
+*.key
+
+# Local database & uploads
+*.db
+*.db-shm
+*.db-wal
+backend/src/ReferFlow.Api/storage/
+
+# Build outputs
+**/bin/
+**/obj/
+frontend/dist/
+frontend/node_modules/
+frontend/tsconfig.tsbuildinfo
+.vercel/

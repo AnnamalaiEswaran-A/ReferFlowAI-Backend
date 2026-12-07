@@ -205,6 +205,7 @@ public class JwtAuthService : IAuthService
             PasswordHash = PasswordHasherHelper.HashPassword(request.Password)
         };
         _db.Users.Add(user);
+        await _db.SaveChangesAsync(ct);
 
         _db.UserProfiles.Add(new UserProfile
         {

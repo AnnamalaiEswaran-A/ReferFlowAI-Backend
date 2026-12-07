@@ -314,19 +314,14 @@ public class ContactDiscoveryService : IContactDiscoveryService
         var companyName = string.IsNullOrWhiteSpace(request.CompanyName) ? "Target Company" : request.CompanyName.Trim();
         string? domain = CleanDomain(request.CompanyDomain)
             ?? await GetSavedCompanyDomainAsync(userId, companyName, ct)
-            ?? await ProbeCompanyDomainAsync(companyName, ct);
-
-        var mxHosts = !string.IsNullOrWhiteSpace(domain)
-            ? await _verifier.GetMxHostsAsync(domain, ct)
-            : new List<string>();
-        var hasValidMx = mxHosts.Count > 0;
+            ?? BuildFallbackDomainSlug(companyName);
 
         var (bouncedEmails, bouncedPatterns) = await GetBouncedInfoForDomainAsync(userId, domain, ct);
         var sourcesChecked = new List<string> { "Browser Extension Capture" };
         var knownEvidence = new List<(string Email, string? Name, string Source)>();
         var preknownByName = new Dictionary<string, DiscoveredContactDto>(StringComparer.OrdinalIgnoreCase);
 
-        // Collect real @domain emails from Saved Contacts, Gmail History, and Company Website to find the real domain pattern
+        // Collect known @domain emails from fast local DB lookups only (no DNS, SMTP, or website probing during capture)
         if (!string.IsNullOrWhiteSpace(domain))
         {
             var domainSuffix = "@" + domain.ToLowerInvariant();
@@ -346,7 +341,7 @@ public class ContactDiscoveryService : IContactDiscoveryService
                 preknownByName.TryAdd(NormalizeLookupName(c.Name), new DiscoveredContactDto(
                     c.Name, c.Email, c.Designation ?? c.RelationshipType.ToString(),
                     CategorizeRole(c.Designation ?? "", request.JobTitle),
-                    companyName, "Saved Contact", "Saved Contact", c.LinkedInUrl, false, new List<string>()));
+                    companyName, "Saved Contact", string.Empty, c.LinkedInUrl, false, new List<string>()));
             }
 
             var gmailMatches = await _db.EmailMessages.AsNoTracking()
@@ -369,27 +364,14 @@ public class ContactDiscoveryService : IContactDiscoveryService
                     knownEvidence.Add((email, isFrom ? msg.FromName : msg.ToName, "Gmail History"));
                     preknownByName.TryAdd(NormalizeLookupName(name), new DiscoveredContactDto(
                         name, email, "Prior Email Thread", CategorizeRole("Employee", request.JobTitle),
-                        companyName, "Gmail History", "Gmail History", null, false, new List<string>()));
-                }
-            }
-
-            // If still no known personal email for this domain, quickly scan company website public pages
-            if (knownEvidence.Count == 0)
-            {
-                using var siteCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                siteCts.CancelAfter(TimeSpan.FromSeconds(4));
-                var sitePeople = await ScrapeCompanyPublicPagesAsync(companyName, domain, request.JobTitle, siteCts.Token);
-                if (sitePeople.Count > 0) sourcesChecked.Add($"Company Website ({domain})");
-                foreach (var sp in sitePeople.Where(s => !s.EmailIsPatternSuggestion && !IsGenericMailbox(s.Email)))
-                {
-                    knownEvidence.Add((sp.Email, sp.Name, $"Website ({domain})"));
-                    preknownByName.TryAdd(NormalizeLookupName(sp.Name), sp);
+                        companyName, "Gmail History", string.Empty, null, false, new List<string>()));
                 }
             }
         }
 
         // Capture direct mailto: emails reported by the extension as evidence too
-        foreach (var p in request.People.Take(25))
+        var peopleList = request.People.Take(25).ToList();
+        foreach (var p in peopleList)
         {
             if (!string.IsNullOrWhiteSpace(p.Email) && !string.IsNullOrWhiteSpace(domain) &&
                 p.Email.EndsWith("@" + domain, StringComparison.OrdinalIgnoreCase) && !IsGenericMailbox(p.Email))
@@ -399,21 +381,7 @@ public class ContactDiscoveryService : IContactDiscoveryService
             }
         }
 
-        var (detectedPattern, patternSource, evidenceCount) = DetectPatternWithSource(knownEvidence, domain, bouncedPatterns);
-        var peopleList = request.People.Take(25).ToList();
-
-        // If no existing @domain evidence exists yet, probe 2 sample imported people across all 7 patterns to lock down the real pattern
-        if (evidenceCount == 0 && hasValidMx && !string.IsNullOrWhiteSpace(domain))
-        {
-            var probed = await ProbeRealPatternFromSampleAsync(domain, peopleList, ct);
-            if (probed.Pattern != EmailPattern.Unknown)
-            {
-                detectedPattern = probed.Pattern;
-                patternSource = probed.Source;
-                sourcesChecked.Add(probed.Source);
-            }
-        }
-
+        var (detectedPattern, patternSource, _) = DetectPatternWithSource(knownEvidence, domain, bouncedPatterns);
         if (detectedPattern == EmailPattern.Unknown)
         {
             detectedPattern = PickDefaultNonBouncedPattern(bouncedPatterns);
@@ -422,37 +390,82 @@ public class ContactDiscoveryService : IContactDiscoveryService
                 : "Default Pattern (first.last)";
         }
 
-        var eval = await EvaluatePeopleAgainstPatternAsync(
-            companyName,
-            domain,
-            request.JobTitle,
-            hasValidMx,
-            detectedPattern,
-            peopleList,
-            "Browser Extension Capture",
-            preknownByName.Values.ToList(),
-            bouncedEmails,
-            ct);
+        var contacts = new List<DiscoveredContactDto>();
+        foreach (var p in peopleList)
+        {
+            var (cleanName, cleanRole) = CleanCapturedPerson(p.Name, p.Headline);
+            if (string.IsNullOrWhiteSpace(cleanName) || cleanName.Length < 2)
+                continue;
 
-        sourcesChecked.Add(hasValidMx ? "DNS MX + Mailbox Probe" : "DNS MX Check");
+            var roleText = string.IsNullOrWhiteSpace(cleanRole) ? "Employee" : cleanRole;
+            var roleCat = CategorizeRole(roleText, request.JobTitle);
 
-        var dedupedSucceeded = eval.Succeeded
+            if (!string.IsNullOrWhiteSpace(p.Email) && p.Email.Contains('@'))
+            {
+                contacts.Add(new DiscoveredContactDto(
+                    cleanName, p.Email.Trim(), roleText, roleCat, companyName,
+                    "Browser Extension Capture", string.Empty, p.ProfileUrl, false, new List<string>()));
+                continue;
+            }
+
+            if (preknownByName.TryGetValue(NormalizeLookupName(cleanName), out var known))
+            {
+                contacts.Add(known with
+                {
+                    Role = string.IsNullOrWhiteSpace(cleanRole) ? known.Role : cleanRole,
+                    LinkedInUrl = p.ProfileUrl ?? known.LinkedInUrl,
+                    VerificationStatus = string.Empty
+                });
+                continue;
+            }
+
+            if (string.IsNullOrWhiteSpace(domain))
+                continue;
+
+            var allCandidates = GenerateEmailCandidates(cleanName, domain, detectedPattern)
+                .Where(e => !bouncedEmails.Contains(e))
+                .ToList();
+            if (allCandidates.Count == 0)
+                continue;
+
+            var primaryEmail = allCandidates[0];
+            var alts = allCandidates.Skip(1).ToList();
+            contacts.Add(new DiscoveredContactDto(
+                cleanName,
+                primaryEmail,
+                roleText,
+                roleCat,
+                companyName,
+                "Browser Extension Capture",
+                string.Empty,
+                p.ProfileUrl,
+                true,
+                alts));
+        }
+
+        var deduped = contacts
             .GroupBy(c => c.Email.Trim().ToLowerInvariant())
             .Select(g => g.First())
             .OrderBy(c => c.RoleCategory == "HR / Recruiter" ? 0 : c.RoleCategory == "Manager" ? 1 : 2)
-            .Take(20)
+            .Take(25)
             .ToList();
 
         return new DiscoverContactsResponse(
             companyName,
             domain,
-            hasValidMx,
-            dedupedSucceeded,
+            !string.IsNullOrWhiteSpace(domain),
+            deduped,
             sourcesChecked,
             PatternToTemplate(detectedPattern, domain),
             patternSource,
-            FormatSmtpStatus(eval.SmtpStatus),
-            eval.Failed);
+            null,
+            new List<FailedCapturedProfileDto>());
+    }
+
+    private static string? BuildFallbackDomainSlug(string companyName)
+    {
+        var slug = new string(companyName.ToLowerInvariant().Where(char.IsLetterOrDigit).ToArray());
+        return slug.Length >= 2 ? $"{slug}.com" : null;
     }
 
     public async Task<ResolveDomainResponse> ResolveDomainFromWebsiteAsync(Guid userId, ResolveDomainFromWebsiteRequest request, CancellationToken ct = default)
@@ -1587,8 +1600,12 @@ public class ContactDiscoveryService : IContactDiscoveryService
 
     private static (string Name, string Role) CleanCapturedPerson(string rawName, string? rawHeadline)
     {
-        var cleaned = Regex.Replace(rawName ?? string.Empty, @"\s*\|\s*LinkedIn.*$", "", RegexOptions.IgnoreCase).Trim();
+        var firstLine = (rawName ?? string.Empty)
+            .Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .FirstOrDefault() ?? string.Empty;
+        var cleaned = Regex.Replace(firstLine, @"\s*\|\s*LinkedIn.*$", "", RegexOptions.IgnoreCase).Trim();
         cleaned = Regex.Replace(cleaned, @"\s*-\s*LinkedIn.*$", "", RegexOptions.IgnoreCase).Trim();
+        cleaned = Regex.Replace(cleaned, @"\s*[•·]\s*(?:1st|2nd|3rd\+?)\b.*$", "", RegexOptions.IgnoreCase).Trim();
 
         var segments = cleaned.Split(new[] { " - ", " – ", " | " }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         var name = segments.Length > 0 ? segments[0] : cleaned;

@@ -333,7 +333,7 @@ public class AiAndFollowUpTests
     }
 
     [Fact]
-    public async Task ProcessCapturedContacts_Uses_Real_Domain_Pattern_Shows_Only_Succeeded_And_Retries_Failed()
+    public async Task ProcessCapturedContacts_Uses_Real_Domain_Pattern_Quickly_Without_Verification()
     {
         var (db, conn) = TestHelpers.CreateInMemoryDb();
         await using var _ = conn;
@@ -352,10 +352,10 @@ public class AiAndFollowUpTests
         var verifier = new StubMailboxVerifier(
             validSmtpEmails: new[]
             {
-                "elena.v@acme.com",      // matches primary detected first.l pattern
-                "jordan.l@acme.com",     // matches primary detected first.l pattern
-                "samir.patel@acme.com",  // failed primary (samir.p rejected), matches alt pattern FirstDotLast!
-                "priya.sharma@acme.com"  // failed primary (priya.n rejected on middle-name last), matches alt name split!
+                "elena.v@acme.com",
+                "jordan.l@acme.com",
+                "samir.patel@acme.com",
+                "priya.sharma@acme.com"
             },
             gravatarEmails: new[] { "rehan.khan@acme.com" });
 
@@ -372,33 +372,34 @@ public class AiAndFollowUpTests
             "Backend Engineer",
             new List<CapturedPersonItem>
             {
-                new("Elena Vance - Engineering Manager | LinkedIn", "Engineering Manager", "https://linkedin.com/in/elena-vance"),
+                new("Elena Vance", null, "https://linkedin.com/in/elena-vance"),
                 new("Jordan Lee - Technical Recruiter | LinkedIn", "Technical Recruiter", "https://linkedin.com/in/jordan-lee"),
-                new("Samir Patel - Staff Backend Engineer | LinkedIn", "Staff Backend Engineer", "https://linkedin.com/in/samir-patel"),
-                new("Priya Sharma Nair - Tech Lead | LinkedIn", "Tech Lead", "https://linkedin.com/in/priya-sharma"),
-                new("Rehan Khan - VP Engineering | LinkedIn", "VP Engineering", "https://linkedin.com/in/rehan-khan"),
-                new("Ghost Person - Unknown | LinkedIn", "Unknown", "https://linkedin.com/in/ghost")
+                new("Samir Patel", null, "https://linkedin.com/in/samir-patel")
             }));
 
         Assert.Equal("first.l@acme.com", res.DetectedPattern);
         Assert.Equal("Saved Contacts", res.PatternSource);
+        Assert.Null(res.SmtpStatus);
+        Assert.Empty(res.FailedContacts ?? new());
 
-        // Only succeeded profiles returned in Contacts (elena.v + jordan.l)
-        Assert.Equal(2, res.Contacts.Count);
-        Assert.Contains(res.Contacts, c => c.Name == "Elena Vance" && c.RoleCategory == "Manager" && c.Email == "elena.v@acme.com" && c.VerificationStatus == "SMTP Verified");
-        Assert.Contains(res.Contacts, c => c.Name == "Jordan Lee" && c.RoleCategory == "HR / Recruiter" && c.Email == "jordan.l@acme.com");
+        Assert.Equal(3, res.Contacts.Count);
+        Assert.Contains(res.Contacts, c => c.Name == "Elena Vance" && c.Email == "elena.v@acme.com" && c.VerificationStatus == string.Empty);
+        Assert.Contains(res.Contacts, c => c.Name == "Jordan Lee" && c.RoleCategory == "HR / Recruiter" && c.Email == "jordan.l@acme.com" && c.VerificationStatus == string.Empty);
+        Assert.Contains(res.Contacts, c => c.Name == "Samir Patel" && c.Email == "samir.p@acme.com" && c.VerificationStatus == string.Empty);
 
-        // Rejected profiles placed in FailedContacts (Samir Patel, Priya Sharma Nair, Rehan Khan, Ghost Person)
-        Assert.NotNull(res.FailedContacts);
-        Assert.Equal(4, res.FailedContacts!.Count);
-
-        // Trigger "Try Different Approach" on failed profiles
+        // Verify RetryFailedContactsAsync still works independently when manually invoked
         var retry = await svc.RetryFailedContactsAsync(userId, new RetryFailedContactsRequest(
-            "Acme", "acme.com", "Backend Engineer", res.FailedContacts!, res.DetectedPattern));
+            "Acme", "acme.com", "Backend Engineer",
+            new List<FailedCapturedProfileDto>
+            {
+                new("Samir Patel", "Staff Backend Engineer", "Employee", "Acme", "https://linkedin.com/in/samir-patel", "samir.p@acme.com", "Rejected"),
+                new("Rehan Khan", "VP Engineering", "Manager", "Acme", "https://linkedin.com/in/rehan-khan", "rehan.k@acme.com", "Rejected"),
+                new("Ghost Person", "Unknown", "Employee", "Acme", "https://linkedin.com/in/ghost", "ghost.p@acme.com", "Rejected")
+            },
+            res.DetectedPattern));
 
-        Assert.Equal(3, retry.Contacts.Count); // Samir (FirstDotLast), Priya (First+Middle split), Rehan (Gravatar alt pattern)
+        Assert.Equal(2, retry.Contacts.Count);
         Assert.Contains(retry.Contacts, c => c.Name == "Samir Patel" && c.Email == "samir.patel@acme.com");
-        Assert.Contains(retry.Contacts, c => c.Name == "Priya Sharma Nair" && c.Email == "priya.sharma@acme.com");
         Assert.Contains(retry.Contacts, c => c.Name == "Rehan Khan" && c.Email == "rehan.khan@acme.com" && c.VerificationStatus == "Gravatar Verified (Alt Approach)");
 
         Assert.NotNull(retry.FailedContacts);

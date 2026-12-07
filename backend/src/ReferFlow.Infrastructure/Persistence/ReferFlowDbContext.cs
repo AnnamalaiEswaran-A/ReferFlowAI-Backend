@@ -45,6 +45,18 @@ public class ReferFlowDbContext : DbContext, IApplicationDbContext
             v => v.Aggregate(0, (acc, item) => HashCode.Combine(acc, item.GetHashCode())),
             v => v.ToList());
 
+        var isPostgres = string.Equals(
+            Database.ProviderName,
+            "Npgsql.EntityFrameworkCore.PostgreSQL",
+            StringComparison.OrdinalIgnoreCase);
+
+        void ConfigureStringList(Microsoft.EntityFrameworkCore.Metadata.Builders.PropertyBuilder<List<string>> prop)
+        {
+            prop.HasConversion(stringListConverter, stringListComparer);
+            if (isPostgres)
+                prop.HasColumnType("jsonb");
+        }
+
         builder.Entity<ApplicationUser>(e =>
         {
             e.ToTable("Users");
@@ -56,9 +68,9 @@ public class ReferFlowDbContext : DbContext, IApplicationDbContext
         {
             e.ToTable("UserProfiles");
             e.HasIndex(x => x.UserId).IsUnique();
-            e.Property(x => x.TechnicalSkills).HasConversion(stringListConverter, stringListComparer);
-            e.Property(x => x.PreferredRoles).HasConversion(stringListConverter, stringListComparer);
-            e.Property(x => x.PreferredLocations).HasConversion(stringListConverter, stringListComparer);
+            ConfigureStringList(e.Property(x => x.TechnicalSkills));
+            ConfigureStringList(e.Property(x => x.PreferredRoles));
+            ConfigureStringList(e.Property(x => x.PreferredLocations));
             e.Property(x => x.TotalExperienceYears).HasPrecision(5, 2);
         });
 
@@ -72,7 +84,7 @@ public class ReferFlowDbContext : DbContext, IApplicationDbContext
         {
             e.ToTable("ResumeVersions");
             e.HasIndex(x => new { x.ResumeId, x.VersionNumber }).IsUnique();
-            e.Property(x => x.ExtractedSkills).HasConversion(stringListConverter, stringListComparer);
+            ConfigureStringList(e.Property(x => x.ExtractedSkills));
             e.HasOne(x => x.Resume).WithMany(r => r.Versions).HasForeignKey(x => x.ResumeId).OnDelete(DeleteBehavior.Cascade);
         });
 
@@ -87,7 +99,7 @@ public class ReferFlowDbContext : DbContext, IApplicationDbContext
             e.ToTable("Jobs");
             e.HasIndex(x => new { x.UserId, x.IsDeleted, x.UpdatedAt });
             e.HasIndex(x => new { x.UserId, x.CompanyId });
-            e.Property(x => x.RequiredSkills).HasConversion(stringListConverter, stringListComparer);
+            ConfigureStringList(e.Property(x => x.RequiredSkills));
             e.HasOne(x => x.Company).WithMany(c => c.Jobs).HasForeignKey(x => x.CompanyId).OnDelete(DeleteBehavior.Restrict);
         });
 
